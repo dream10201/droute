@@ -10,11 +10,18 @@ mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
-use config::{Config, Endpoint, Protocol};
+use config::{Config, Endpoint, LoadBalance, Protocol};
 use dns::Query;
 use domain::base::{Header, iana::Rcode};
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
-use std::{env, fs, sync::Arc, time::Duration};
+use std::{
+    env, fs,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::Semaphore,
@@ -25,13 +32,20 @@ use upstream::Upstream;
 
 struct Server {
     upstreams: Vec<Upstream>,
+    load_balance: LoadBalance,
+    cursor: AtomicUsize,
     timeout: Duration,
     queries: Arc<Semaphore>,
     clients: Arc<Semaphore>,
 }
 
 impl Server {
-    fn new(upstreams: Vec<config::Upstream>, timeout_ms: u32, limit: u16) -> Result<Self> {
+    fn new(
+        upstreams: Vec<config::Upstream>,
+        load_balance: LoadBalance,
+        timeout_ms: u32,
+        limit: u16,
+    ) -> Result<Self> {
         let limit = usize::from(limit);
         ensure!(limit > 0 && timeout_ms > 0, "limits must be positive");
         ensure!(!upstreams.is_empty(), "upstream required");
@@ -41,10 +55,23 @@ impl Server {
                 .enumerate()
                 .map(|(i, up)| Upstream::new(up).with_context(|| format!("upstream {}", i + 1)))
                 .collect::<Result<_>>()?,
+            load_balance,
+            cursor: AtomicUsize::new(0),
             timeout: Duration::from_millis(timeout_ms.into()),
             queries: Arc::new(Semaphore::new(limit)),
             clients: Arc::new(Semaphore::new(limit)),
         })
+    }
+
+    fn upstream_order(&self) -> impl Iterator<Item = usize> {
+        let count = self.upstreams.len();
+        let start = match self.load_balance {
+            _ if count == 1 => 0,
+            LoadBalance::Failover => 0,
+            LoadBalance::RoundRobin => self.cursor.fetch_add(1, Ordering::Relaxed) % count,
+            LoadBalance::Random => rand::random_range(0..count),
+        };
+        (start..count).chain(0..start)
     }
 
     async fn resolve(&self, data: BytesMut, udp: bool) -> Option<Bytes> {
@@ -52,8 +79,11 @@ impl Server {
             Ok(query) => query,
             Err(response) => return response,
         };
-        for (index, upstream) in self.upstreams.iter().enumerate() {
-            if let Some(answer) = upstream.query(&mut request, self.timeout, index).await {
+        for index in self.upstream_order() {
+            if let Some(answer) = self.upstreams[index]
+                .query(&mut request, self.timeout, index)
+                .await
+            {
                 if udp && answer.len() > request.udp_limit {
                     return Some(request.reply(Header::for_message_slice(&answer).rcode(), true));
                 }
@@ -156,6 +186,7 @@ async fn main() -> Result<()> {
     ensure!(!cfg.listen.is_empty(), "listener required");
     let server = Arc::new(Server::new(
         cfg.upstream,
+        cfg.load_balance,
         cfg.timeout_ms.unwrap_or(3000),
         cfg.max_inflight.unwrap_or(512),
     )?);

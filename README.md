@@ -10,6 +10,7 @@ Rust DNS 转发器。支持 UDP、TCP、DoH 和 HTTP/3 上游，可为每个上�
 listen = ["udp://127.0.0.1:53", "tcp://127.0.0.1:53"]
 timeout_ms = 3000
 max_inflight = 512
+load_balance = "round_robin"
 
 [[upstream]]
 url = "h3://1.1.1.1/dns-query"
@@ -22,7 +23,8 @@ socks5 = { address = "127.0.0.1:1080" }
 
 - `listen` 可只保留一种协议，也可设置多个监听地址。IPv6 地址用方括号包围。
 - `timeout_ms` 为单个上游的超时时间。`max_inflight` 限制同时处理的查询数和 TCP 客户端连接数。
-- 上游按配置顺序尝试。超时、传输失败或响应无效时尝试下一项，全部失败返回 `SERVFAIL`。有效 DNS 响应直接返回。
+- `load_balance` 放在第一个 `[[upstream]]` 之前。`failover`（默认）始终优先第一项，`round_robin` 按查询轮询，`random` 等概率随机选择首选上游。所有监听地址和协议共享轮询顺序。
+- 超时、传输失败或响应无效时按配置顺序尝试下一项，到末尾后从头继续。每个上游最多尝试一次，全部失败返回 `SERVFAIL`。有效 DNS 响应直接返回。
 - 省略 `socks5` 的上游使用直连。认证字段为 `username` 和 `password`，需同时设置。UDP 和 HTTP/3 要求代理支持 UDP ASSOCIATE。
 - 监听、上游和代理只接受 IP 地址。加密上游按 IP 校验证书，路径按配置原样请求。
 

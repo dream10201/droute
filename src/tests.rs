@@ -10,11 +10,7 @@ use fast_socks5::{
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use net::Route;
-use std::{
-    convert::Infallible,
-    net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{convert::Infallible, net::SocketAddr};
 
 const LOCAL: &str = "127.0.0.1:0";
 const WAIT: Duration = Duration::from_secs(4);
@@ -59,6 +55,58 @@ fn config_and_addresses() -> Result<()> {
     ] {
         assert!(Endpoint::parse(bad).is_err(), "{bad}");
     }
+    Ok(())
+}
+
+#[test]
+fn load_balance_config_and_order() -> Result<()> {
+    let base = r#"
+        listen = ["udp://127.0.0.1"]
+        upstream = [{ url = "udp://127.0.0.1" }, { url = "tcp://127.0.0.2" }, { url = "udp://127.0.0.3" }]
+    "#;
+    let server = |setting: &str| -> Result<Server> {
+        let cfg: Config = toml::from_str(&format!("{base}{setting}"))?;
+        Server::new(cfg.upstream, cfg.load_balance, 1000, 8)
+    };
+    let default = server("")?;
+    let round_robin = server(r#"load_balance = "round_robin""#)?;
+    let random = server(r#"load_balance = "random""#)?;
+    assert!(server(r#"load_balance = "invalid""#).is_err());
+    for expected in [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 1, 2]] {
+        assert!(default.upstream_order().eq([0, 1, 2]));
+        assert!(round_robin.upstream_order().eq(expected));
+        let mut order: Vec<_> = random.upstream_order().collect();
+        order.sort_unstable();
+        assert_eq!(order, [0, 1, 2]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn round_robin_wraps_on_failure_without_skipping_a_turn() -> Result<()> {
+    let mut upstreams = Vec::new();
+    for count in [1, 2] {
+        let udp = UdpSocket::bind(LOCAL).await?;
+        upstreams.push(config(format!("udp://{}", udp.local_addr()?)));
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
+                udp.send_to(&response(&buf[..len], count), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+    let failed = TcpListener::bind(LOCAL).await?;
+    upstreams.push(config(format!("tcp://{}", failed.local_addr()?)));
+    let failure = tokio::spawn(async move { drop(failed.accept().await.unwrap()) });
+    let server = Server::new(upstreams, LoadBalance::RoundRobin, 1000, 8)?;
+    assert!(server.resolve(BytesMut::new(), true).await.is_none());
+    for (i, count) in [1, 2, 1, 1, 2].into_iter().enumerate() {
+        let answer = server.resolve(QUERY.into(), i % 2 == 0).await.unwrap();
+        assert_eq!(answer, response(QUERY, count));
+    }
+    timeout(WAIT, failure).await??;
     Ok(())
 }
 
@@ -148,7 +196,7 @@ async fn udp_truncation_retries_tcp_through_proxy() -> Result<()> {
     let (socks, count) = proxy().await?;
     let mut up = config(format!("udp://{address}"));
     up.socks5 = Some(socks);
-    let server = Server::new(vec![up], 2000, 8)?;
+    let server = Server::new(vec![up], LoadBalance::default(), 2000, 8)?;
     tokio::spawn(async move {
         let mut buf = [0; 512];
         let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
@@ -170,7 +218,7 @@ async fn udp_truncation_retries_tcp_through_proxy() -> Result<()> {
 async fn invalid_udp_answers_and_tcp_pipeline() -> Result<()> {
     let udp = UdpSocket::bind(LOCAL).await?;
     let up = config(format!("udp://{}", udp.local_addr()?));
-    let server = Arc::new(Server::new(vec![up], 2000, 8)?);
+    let server = Arc::new(Server::new(vec![up], LoadBalance::default(), 2000, 8)?);
     let listener = TcpListener::bind(LOCAL).await?;
     let mut stream = dns::framed(TcpStream::connect(listener.local_addr()?).await?);
     tokio::spawn(server.tcp(listener));
@@ -207,6 +255,7 @@ async fn udp_listener_and_tcp_pool() -> Result<()> {
     let tcp = TcpListener::bind(LOCAL).await?;
     let server = Arc::new(Server::new(
         vec![config(format!("tcp://{}", tcp.local_addr()?))],
+        LoadBalance::default(),
         2000,
         4,
     )?);
@@ -243,7 +292,7 @@ async fn proxy_failure_never_dials_directly() -> Result<()> {
         username: None,
         password: None,
     });
-    let server = Server::new(vec![up], 40, 1)?;
+    let server = Server::new(vec![up], LoadBalance::default(), 40, 1)?;
     let answer = server.resolve(QUERY.into(), true).await.unwrap();
     assert_eq!(Header::for_message_slice(&answer).rcode(), Rcode::SERVFAIL);
     assert!(dest.try_recv(&mut [0; 64]).is_err());

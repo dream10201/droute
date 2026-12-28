@@ -1,6 +1,7 @@
 listen = ["udp://0.0.0.0:53", "tcp://0.0.0.0:53"]
 timeout_ms = 3000
 max_inflight = 512
+load_balance = "failover"
 
 [[upstream]]
 url = "https://1.1.1.1/dns-query"

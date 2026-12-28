@@ -8,8 +8,19 @@ use std::net::{IpAddr, SocketAddr};
 pub struct Config {
     pub listen: Vec<String>,
     pub upstream: Vec<Upstream>,
+    #[serde(default)]
+    pub load_balance: LoadBalance,
     pub timeout_ms: Option<u32>,
     pub max_inflight: Option<u16>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBalance {
+    #[default]
+    Failover,
+    RoundRobin,
+    Random,
 }
 
 #[derive(Deserialize)]
