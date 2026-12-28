@@ -1,0 +1,68 @@
+name: Container
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/dream10201/droute
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: |
+          docker buildx build --platform linux/amd64 --load --provenance=false -t "$IMAGE:$GITHUB_SHA" .
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$IMAGE:$GITHUB_SHA")" = linux/amd64
+          docker run -d --name droute --read-only --cap-drop ALL \
+            --sysctl net.ipv4.ip_unprivileged_port_start=53 \
+            -p 127.0.0.1::53/udp -p 127.0.0.1::53/tcp "$IMAGE:$GITHUB_SHA"
+          trap 'docker logs droute; docker rm -f droute' EXIT
+          python3 - <<'PY'
+          import socket, subprocess
+          def port(proto):
+              mapping = subprocess.check_output(["docker", "port", "droute", f"53/{proto}"])
+              return ("127.0.0.1", int(mapping.rsplit(b":", 1)[1]))
+          query = bytes.fromhex("abcd01000000000000000000")
+          expected = bytes.fromhex("abcd81810000000000000000")
+          with socket.socket(type=socket.SOCK_DGRAM) as udp:
+              udp.settimeout(3)
+              udp.sendto(query, port("udp"))
+              assert udp.recv(512) == expected
+          with socket.create_connection(port("tcp"), timeout=3) as tcp:
+              tcp.sendall(b"\x00\x0c" + query)
+              assert tcp.makefile("rb").read(14) == b"\x00\x0c" + expected
+          PY
+          docker save "$IMAGE:$GITHUB_SHA" | gzip -1 > droute-linux-amd64.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: droute-linux-amd64
+          path: droute-linux-amd64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+      - name: Publish
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+          docker push "$IMAGE:latest"

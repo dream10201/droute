@@ -1,0 +1,36 @@
+[package]
+name = "droute"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+domain = { version = "0.13", default-features = false, features = ["std"] }
+fast-socks5 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http = "1"
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tower-service = "0.3"
+webpki-roots = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
