@@ -11,7 +11,7 @@ mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
-use cache::Cache;
+use cache::{Cache, Pending};
 use config::{Config, Endpoint, LoadBalance, Protocol};
 use dns::Query;
 use domain::base::{Header, iana::Rcode};
@@ -26,7 +26,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -82,36 +82,66 @@ impl Server {
         (start..count).chain(0..start)
     }
 
+    fn prepare(
+        &self,
+        data: impl AsRef<[u8]> + Into<BytesMut>,
+        udp: bool,
+    ) -> Result<(Query, OwnedSemaphorePermit), Option<Bytes>> {
+        if data.as_ref().len() < 12 {
+            return Err(None);
+        }
+        if let Some(cache) = &self.cache
+            && let Some(hit) = cache
+                .lock()
+                .unwrap()
+                .get(data.as_ref(), udp, Instant::now())
+        {
+            return Err(Some(hit));
+        }
+        let permit = self.queries.clone().try_acquire_owned();
+        if udp && permit.is_err() {
+            return Err(None);
+        }
+        let query = Query::parse(data.into())?;
+        let permit = permit.map_err(|_| Some(query.reply(Rcode::SERVFAIL, false)))?;
+        Ok((query, permit))
+    }
+
     async fn resolve(&self, data: BytesMut, udp: bool) -> Option<Bytes> {
-        let mut request = match Query::parse(data) {
-            Ok(query) => query,
-            Err(response) => return response,
+        let (query, _permit) = match self.prepare(data, udp) {
+            Ok(request) => request,
+            Err(answer) => return answer,
         };
+        Some(self.answer(query, udp).await)
+    }
+
+    async fn answer(&self, mut request: Query, udp: bool) -> Bytes {
         let answer = self.lookup(&mut request).await;
         if udp && answer.len() > request.udp_limit {
-            return Some(request.reply(Header::for_message_slice(&answer).rcode(), true));
+            return request.reply(Header::for_message_slice(&answer).rcode(), true);
         }
-        Some(answer)
+        answer
     }
 
     async fn lookup(&self, request: &mut Query) -> Bytes {
-        let cache = self.cache.as_ref().filter(|_| request.cacheable);
-        if let Some(cache) = cache
-            && let Some(answer) = cache.lock().unwrap().get(request, Instant::now())
-        {
-            return answer;
-        }
+        let Some(cache) = self.cache.as_ref().filter(|_| request.cacheable) else {
+            return self.forward(request).await;
+        };
+        let pending = match Pending::acquire(cache, request).await {
+            Ok(pending) => pending,
+            Err(answer) => return answer,
+        };
+        let answer = self.forward(request).await;
+        pending.publish(request, &answer);
+        answer
+    }
+
+    async fn forward(&self, request: &mut Query) -> Bytes {
         for index in self.upstream_order() {
             if let Some(answer) = self.upstreams[index]
                 .query(request, self.timeout, index)
                 .await
             {
-                if let Some(cache) = cache {
-                    cache
-                        .lock()
-                        .unwrap()
-                        .insert(request, &answer, Instant::now());
-                }
                 return answer.freeze();
             }
         }
@@ -123,21 +153,21 @@ impl Server {
         let mut buffer = vec![0; u16::MAX.into()];
         loop {
             let (len, peer) = socket.recv_from(&mut buffer).await?;
-            if len < 12 {
-                continue;
-            }
-            let Ok(permit) = self.queries.clone().try_acquire_owned() else {
-                continue;
-            };
-            let server = self.clone();
-            let socket = socket.clone();
-            let query = BytesMut::from(&buffer[..len]);
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Some(answer) = server.resolve(query, true).await {
+            match self.prepare(&buffer[..len], true) {
+                Ok((query, permit)) => {
+                    let server = self.clone();
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let answer = server.answer(query, true).await;
+                        let _ = socket.send_to(&answer, peer).await;
+                    });
+                }
+                Err(Some(answer)) => {
                     let _ = socket.send_to(&answer, peer).await;
                 }
-            });
+                Err(None) => {}
+            }
         }
     }
 
@@ -172,15 +202,7 @@ impl Server {
                     if let Some(frame) = frame? {
                         let data = frame?;
                         ensure!(data.len() >= 12, "short DNS frame");
-                        pending.push(async move {
-                            match self.queries.try_acquire() {
-                                Ok(_permit) => self.resolve(data, false).await,
-                                Err(_) => match Query::parse(data) {
-                                    Ok(q) => Some(q.reply(Rcode::SERVFAIL, false)),
-                                    Err(response) => response,
-                                }
-                            }
-                        });
+                        pending.push(self.resolve(data, false));
                     } else {
                         eof = true;
                     }

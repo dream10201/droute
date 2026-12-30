@@ -1,7 +1,7 @@
 use crate::net::Route;
 use anyhow::{Result, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use http::{Request, Response, Uri, header};
+use http::{HeaderValue, Request, Response, Uri, header};
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
@@ -11,6 +11,7 @@ use hyper_util::{
 use rustls::{ClientConfig, RootCertStore};
 use std::{
     pin::Pin,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -21,11 +22,15 @@ const MIME: &str = "application/dns-message";
 
 #[allow(deprecated)]
 pub fn tls() -> ClientConfig {
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    static ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
+        Arc::new(RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+    });
     ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_root_certificates(roots)
+        .with_root_certificates(ROOTS.clone())
         .with_no_client_auth()
 }
 
@@ -80,8 +85,8 @@ impl Https {
 
 pub fn request(uri: &Uri, len: usize) -> Result<Request<()>> {
     Ok(Request::post(uri.clone())
-        .header(header::ACCEPT, MIME)
-        .header(header::CONTENT_TYPE, MIME)
+        .header(header::ACCEPT, HeaderValue::from_static(MIME))
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(MIME))
         .header(header::CONTENT_LENGTH, len)
         .body(())?)
 }
@@ -113,13 +118,19 @@ impl Answer {
             length.is_none_or(|n| (12..=65535).contains(&n)),
             "invalid DNS body length"
         );
-        let age = headers
-            .get(header::AGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let age = match headers.get(header::AGE) {
+            Some(value) => {
+                let age = value.to_str()?;
+                ensure!(
+                    !age.is_empty() && age.bytes().all(|b| b.is_ascii_digit()),
+                    "invalid HTTP Age"
+                );
+                age.parse().unwrap_or(u32::MAX)
+            }
+            None => 0,
+        };
         Ok(Self {
-            data: BytesMut::with_capacity(length.unwrap_or(512)),
+            data: BytesMut::new(),
             length,
             age,
         })
@@ -127,7 +138,7 @@ impl Answer {
 
     pub fn append(&mut self, data: impl Buf) -> Result<()> {
         ensure!(
-            data.remaining() <= 65535 - self.data.len(),
+            data.remaining() <= self.length.unwrap_or(65535) - self.data.len(),
             "DNS body too large"
         );
         self.data.put(data);
@@ -136,7 +147,7 @@ impl Answer {
 
     pub fn finish(mut self) -> Result<BytesMut> {
         ensure!(
-            self.length.is_none_or(|n| n == self.data.len()),
+            self.data.len() >= 12 && self.length.is_none_or(|n| n == self.data.len()),
             "incomplete DNS body"
         );
         if self.age != 0 {

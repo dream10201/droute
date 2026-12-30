@@ -6,7 +6,7 @@ use crate::{
     net::{Datagram, Route},
 };
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use domain::base::Header;
 use futures_util::{SinkExt, StreamExt};
 use std::{
@@ -67,7 +67,7 @@ impl Upstream {
         let mut data: BytesMut = std::mem::take(&mut request.data).into();
         dns::set_id(&mut data, id);
         request.data = BytesMut::freeze(data);
-        let result = timeout(deadline, self.exchange(request.data.clone())).await;
+        let result = timeout(deadline, self.exchange(&request.data)).await;
         let error = match result {
             Ok(Ok(mut answer)) => {
                 dns::set_id(&mut answer, request.id);
@@ -84,13 +84,13 @@ impl Upstream {
         None
     }
 
-    async fn exchange(&self, query: Bytes) -> Result<BytesMut> {
+    async fn exchange(&self, query: &Bytes) -> Result<BytesMut> {
         let answer = match &self.transport {
             Transport::Plain(plain) => return plain.query(query).await,
             Transport::Https(client) => client.query(query.clone()).await?,
             Transport::H3(client) => client.query(query.clone()).await?,
         };
-        dns::validate(&query, &answer)?;
+        dns::validate(query, &answer)?;
         Ok(answer)
     }
 }
@@ -106,12 +106,11 @@ impl<T> Default for Pool<T> {
 impl<T> Pool<T> {
     fn take(&self) -> Option<T> {
         let mut idle = self.0.lock().unwrap();
-        let (when, item) = idle.pop()?;
-        if when.elapsed() < Duration::from_secs(15) {
-            return Some(item);
-        }
-        idle.clear();
-        None
+        let now = Instant::now();
+        let expired =
+            idle.partition_point(|(when, _)| now.duration_since(*when) >= Duration::from_secs(15));
+        idle.drain(..expired);
+        idle.pop().map(|(_, item)| item)
     }
 
     fn put(&self, item: T) {
@@ -129,29 +128,29 @@ struct Plain {
 }
 
 impl Plain {
-    async fn query(&self, query: Bytes) -> Result<BytesMut> {
+    async fn query(&self, query: &Bytes) -> Result<BytesMut> {
         if let Some(pool) = &self.udp {
-            let socket = match pool.take() {
+            let socket = match self.route.proxy.as_ref().and_then(|_| pool.take()) {
                 Some(socket) if socket.check_control().is_ok() => socket,
                 _ => self.route.udp().await?,
             };
-            let answer = udp_query(&socket, &query).await?;
+            let answer = udp_query(&socket, query).await?;
             if self.route.proxy.is_some() {
                 pool.put(socket);
             }
             if !Header::for_message_slice(&answer).tc() {
-                dns::validate(&query, &answer)?;
+                dns::validate_records(&answer)?;
                 return Ok(answer);
             }
         }
         if let Some(mut tcp) = self.tcp.take()
-            && let Ok(answer) = tcp_query(&mut tcp, &query).await
+            && let Ok(answer) = tcp_query(&mut tcp, query).await
         {
             self.tcp.put(tcp);
             return Ok(answer);
         }
         let mut tcp = dns::framed(self.route.tcp().await?);
-        let answer = tcp_query(&mut tcp, &query).await?;
+        let answer = tcp_query(&mut tcp, query).await?;
         self.tcp.put(tcp);
         Ok(answer)
     }
@@ -159,6 +158,7 @@ impl Plain {
 
 async fn udp_query(socket: &Datagram, query: &[u8]) -> Result<BytesMut> {
     socket.socket.send(&socket.wrap(query)).await?;
+    socket.socket.readable().await?;
     let mut data = BytesMut::with_capacity(u16::MAX.into());
     loop {
         data.clear();
@@ -166,7 +166,8 @@ async fn udp_query(socket: &Datagram, query: &[u8]) -> Result<BytesMut> {
         if let Some(answer) = data.strip_prefix(socket.header.as_slice())
             && dns::matches(query, answer)
         {
-            return Ok(data.split_off(socket.header.len()));
+            data.advance(socket.header.len());
+            return Ok(data);
         }
     }
 }

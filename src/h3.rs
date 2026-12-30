@@ -78,12 +78,12 @@ impl H3 {
 
     pub async fn query(&self, query: Bytes) -> Result<BytesMut> {
         let session = self.session(None).await?;
-        let request = http::request(&self.uri, query.len())?;
-        let mut stream = match session.sender.clone().send_request(request.clone()).await {
+        let request = || http::request(&self.uri, query.len());
+        let mut stream = match session.sender.clone().send_request(request()?).await {
             Ok(stream) => stream,
             Err(_) => {
                 let session = self.session(Some(&session)).await?;
-                session.sender.clone().send_request(request).await?
+                session.sender.clone().send_request(request()?).await?
             }
         };
         stream.send_data(query).await?;

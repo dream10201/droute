@@ -1,24 +1,33 @@
-use crate::dns::{self, Query};
+use crate::dns::{self, Query, Ttls};
 use bytes::{Bytes, BytesMut};
-use domain::base::{Message, Rtype, iana::Rcode, message::Section};
+use domain::base::{Header, iana::Rcode};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::broadcast;
 
-// Estimated per-entry cost of both tree indexes, shared key and allocation overhead.
 const ENTRY_OVERHEAD: usize = 256;
 
 struct Entry {
     answer: Box<[u8]>,
+    ttls: Ttls,
     stored: Instant,
     expires: Instant,
+    truncate_at: Option<usize>,
+}
+
+impl Entry {
+    fn size(&self, key: &[u8]) -> usize {
+        ENTRY_OVERHEAD + key.len() + self.answer.len() + self.ttls.size()
+    }
 }
 
 pub struct Cache {
-    entries: BTreeMap<Arc<[u8]>, Entry>,
+    entries: HashMap<Arc<[u8]>, Entry>,
     expiry: BTreeSet<(Instant, Arc<[u8]>)>,
+    pending: HashMap<Arc<[u8]>, Option<broadcast::Sender<Bytes>>>,
     used: usize,
     limit: usize,
 }
@@ -26,84 +35,113 @@ pub struct Cache {
 impl Cache {
     pub fn new(limit: usize) -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: HashMap::new(),
             expiry: BTreeSet::new(),
+            pending: HashMap::new(),
             used: 0,
             limit,
         }
     }
 
-    pub fn get(&self, query: &Query, now: Instant) -> Option<Bytes> {
-        let entry = self.entries.get(&query.data[2..])?;
+    pub fn get(&self, data: &[u8], udp: bool, now: Instant) -> Option<Bytes> {
+        let entry = self.entries.get(data.get(2..)?)?;
         if now >= entry.expires {
             return None;
         }
+        let id = Header::for_message_slice(data).id();
+        if udp && let Some(end) = entry.truncate_at {
+            return Some(dns::reply(&data[..end], id, Rcode::NOERROR, true));
+        }
         let mut answer = BytesMut::from(entry.answer.as_ref());
-        dns::set_id(&mut answer, query.id);
+        dns::set_id(&mut answer, id);
         let age = now.duration_since(entry.stored).as_secs() as u32;
         if age != 0 {
-            dns::subtract_age(&mut answer, age).ok()?;
+            entry.ttls.subtract(&mut answer, age);
         }
         Some(answer.freeze())
     }
 
     pub fn insert(&mut self, query: &Query, answer: &[u8], now: Instant) {
         let key = &query.data[2..];
-        let size = ENTRY_OVERHEAD + key.len() + answer.len();
+        let Ok(ttls) = Ttls::read(answer) else {
+            return;
+        };
+        if ttls.cache_ttl == 0 {
+            return;
+        }
+        let expires = now + Duration::from_secs(ttls.cache_ttl.into());
+        let entry = Entry {
+            answer: answer.into(),
+            ttls,
+            stored: now,
+            expires,
+            truncate_at: (answer.len() > query.udp_limit).then_some(query.question_end),
+        };
+        let size = entry.size(key);
         if size > self.limit {
             return;
         }
-        let Some(ttl) = cache_ttl(answer) else {
-            return;
-        };
         if let Some((key, old)) = self.entries.remove_entry(key) {
-            self.used -= ENTRY_OVERHEAD + key.len() + old.answer.len();
+            self.used -= old.size(&key);
             self.expiry.remove(&(old.expires, key));
         }
         while self.used > self.limit - size {
             let (_, key) = self.expiry.pop_first().unwrap();
             let old = self.entries.remove(&key).unwrap();
-            self.used -= ENTRY_OVERHEAD + key.len() + old.answer.len();
+            self.used -= old.size(&key);
         }
-        let key: Arc<[u8]> = key.into();
-        let expires = now + ttl;
+        let key = self
+            .pending
+            .get_key_value(key)
+            .map_or_else(|| Arc::from(key), |(key, _)| key.clone());
         self.expiry.insert((expires, key.clone()));
-        self.entries.insert(
-            key,
-            Entry {
-                answer: answer.into(),
-                stored: now,
-                expires,
-            },
-        );
+        self.entries.insert(key, entry);
         self.used += size;
     }
 }
 
-fn cache_ttl(answer: &[u8]) -> Option<Duration> {
-    let msg = Message::from_slice(answer).ok()?;
-    if msg.header().tc()
-        || msg.header().rcode() != Rcode::NOERROR
-        || msg.header_counts().ancount() == 0
-    {
-        return None;
-    }
-    let mut ttl = u32::MAX;
-    for record in msg {
-        let (record, section) = record.ok()?;
-        let seconds = record.ttl().as_secs();
-        match record.rtype() {
-            Rtype::OPT
-                if section == Section::Additional
-                    && record.rdlen() == 0
-                    && seconds <= u16::MAX.into() =>
-            {
-                continue;
+pub struct Pending<'a> {
+    cache: &'a Mutex<Cache>,
+    key: Arc<[u8]>,
+}
+
+impl<'a> Pending<'a> {
+    pub async fn acquire(cache: &'a Mutex<Cache>, query: &Query) -> Result<Self, Bytes> {
+        let key = &query.data[2..];
+        loop {
+            let mut receiver = {
+                let mut state = cache.lock().unwrap();
+                if let Some(slot) = state.pending.get_mut(key) {
+                    slot.get_or_insert_with(|| broadcast::Sender::new(1))
+                        .subscribe()
+                } else {
+                    if let Some(hit) = state.get(&query.data, false, Instant::now()) {
+                        return Err(hit);
+                    }
+                    let key: Arc<[u8]> = key.into();
+                    state.pending.insert(key.clone(), None);
+                    return Ok(Self { cache, key });
+                }
+            };
+            if let Ok(answer) = receiver.recv().await {
+                let mut data = BytesMut::from(answer);
+                dns::set_id(&mut data, query.id);
+                return Err(data.freeze());
             }
-            Rtype::OPT | Rtype::TKEY | Rtype::TSIG | Rtype::SIG => return None,
-            _ if seconds == 0 || seconds > i32::MAX as u32 => return None,
-            _ => ttl = ttl.min(seconds),
         }
     }
-    Some(Duration::from_secs(ttl.into()))
+
+    pub fn publish(&self, query: &Query, answer: &Bytes) {
+        let mut state = self.cache.lock().unwrap();
+        state.insert(query, answer, Instant::now());
+        if let Some(sender) = &state.pending[&self.key] {
+            let _ = sender.send(answer.clone());
+        }
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.cache.lock().unwrap().pending.remove(&self.key);
+    }
 }
