@@ -59,16 +59,21 @@ fn config_and_addresses() -> Result<()> {
 }
 
 #[test]
-fn load_balance_config_and_order() -> Result<()> {
+fn server_config_and_upstream_order() -> Result<()> {
     let base = r#"
         listen = ["udp://127.0.0.1"]
         upstream = [{ url = "udp://127.0.0.1" }, { url = "tcp://127.0.0.2" }, { url = "udp://127.0.0.3" }]
     "#;
     let server = |setting: &str| -> Result<Server> {
         let cfg: Config = toml::from_str(&format!("{base}{setting}"))?;
-        Server::new(cfg.upstream, cfg.load_balance, 1000, 8)
+        Server::new(cfg.upstream, cfg.load_balance, 1000, 8, cfg.cache_max_mib)
     };
     let default = server("")?;
+    assert!(default.cache.is_none());
+    assert!(server("cache_max_mib = 0")?.cache.is_none());
+    assert!(server("cache_max_mib = 16")?.cache.is_some());
+    assert!(server("cache_max_mib = -1").is_err());
+    assert!(server(&format!("cache_max_mib = {}", i64::MAX)).is_err());
     let round_robin = server(r#"load_balance = "round_robin""#)?;
     let random = server(r#"load_balance = "random""#)?;
     assert!(server(r#"load_balance = "invalid""#).is_err());
@@ -78,6 +83,119 @@ fn load_balance_config_and_order() -> Result<()> {
         let mut order: Vec<_> = random.upstream_order().collect();
         order.sort_unstable();
         assert_eq!(order, [0, 1, 2]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_shares_full_answers_and_preserves_round_robin() -> Result<()> {
+    let mut upstreams = Vec::new();
+    for count in [40, 1] {
+        let udp = UdpSocket::bind(LOCAL).await?;
+        upstreams.push(config(format!("udp://{}", udp.local_addr()?)));
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+            udp.send_to(&response(&buf[..len], count), peer)
+                .await
+                .unwrap();
+        });
+    }
+    let server = Server::new(upstreams, LoadBalance::RoundRobin, 1000, 8, 1)?;
+    let truncated = server.resolve(QUERY.into(), true).await.unwrap();
+    assert!(Header::for_message_slice(&truncated).tc());
+    let mut next = BytesMut::from(QUERY);
+    dns::set_id(&mut next, 0x4321);
+    assert_eq!(
+        server.resolve(next.clone(), false).await.unwrap(),
+        response(&next, 40)
+    );
+    assert_eq!(server.resolve(QUERY.into(), true).await.unwrap(), truncated);
+    next[3] |= 0x10;
+    assert_eq!(
+        server.resolve(next.clone(), true).await.unwrap(),
+        response(&next, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn cache_ages_records_and_expires_at_shortest_ttl() -> Result<()> {
+    let opt = b"\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00";
+    let mut packet = BytesMut::from(QUERY);
+    packet[11] = 1;
+    packet.extend_from_slice(opt);
+    let query = Query::parse(packet.clone()).unwrap();
+    assert!(query.cacheable);
+    let mut answer = BytesMut::from(response(QUERY, 1));
+    answer[9] = 1;
+    answer[11] = 1;
+    answer.extend_from_slice(A);
+    answer[QUERY.len() + A.len() + 9] = 5;
+    answer.extend_from_slice(opt);
+
+    let now = Instant::now();
+    let mut cache = Cache::new(1024);
+    cache.insert(&query, &answer, now);
+    for age in [2, 4] {
+        let hit = cache.get(&query, now + Duration::from_secs(age)).unwrap();
+        let msg = Message::from_slice(&hit)?;
+        assert_eq!(
+            msg.answer()?.next().unwrap()?.ttl().as_secs(),
+            60 - age as u32
+        );
+        assert_eq!(
+            msg.authority()?.next().unwrap()?.ttl().as_secs(),
+            5 - age as u32
+        );
+        assert!(hit.ends_with(opt));
+    }
+    assert!(cache.get(&query, now + Duration::from_secs(5)).is_none());
+    packet[QUERY.len() + 7] = 0;
+    assert!(cache.get(&Query::parse(packet).unwrap(), now).is_none());
+    Ok(())
+}
+
+#[test]
+fn cache_skips_errors_truncation_zero_ttl_and_edns_options() {
+    let now = Instant::now();
+    let query = Query::parse(QUERY.into()).unwrap();
+    let mut cache = Cache::new(1024);
+    cache.insert(&query, &response(QUERY, 0), now);
+    assert!(cache.get(&query, now).is_none());
+    for (offset, value) in [(2, 0x83), (3, 2), (3, 3), (QUERY.len() + 9, 0)] {
+        let mut answer = BytesMut::from(response(QUERY, 1));
+        answer[offset] = value;
+        cache.insert(&query, &answer, now);
+        assert!(cache.get(&query, now).is_none());
+    }
+    let mut packet = BytesMut::from(QUERY);
+    packet[11] = 1;
+    packet.extend_from_slice(b"\0\0\x29\x04\xd0\0\0\0\0\0\x04\0\x0c\0\0");
+    assert!(!Query::parse(packet).unwrap().cacheable);
+}
+
+#[test]
+fn cache_evicts_by_expiry_within_byte_limit() -> Result<()> {
+    let now = Instant::now();
+    let mut cache = Cache::new(2048);
+    let [first, second, third] = b"abc".map(|name| {
+        let mut data = BytesMut::from(QUERY);
+        data[13] = name;
+        Query::parse(data).unwrap()
+    });
+    let mut short = BytesMut::from(response(&second.data, 40));
+    dns::subtract_age(&mut short, 50)?;
+    cache.insert(&first, &response(&first.data, 40), now);
+    cache.insert(&second, &short, now);
+    cache.insert(&third, &response(&third.data, 1), now);
+    assert!(cache.get(&second, now).is_none());
+    assert!(cache.get(&first, now).is_some());
+    cache.insert(&first, &response(&first.data, 1), now);
+    cache.insert(&second, &short, now);
+    cache.insert(&first, &response(&first.data, 128), now);
+    for query in [&first, &second, &third] {
+        assert!(cache.get(query, now).is_some());
     }
     Ok(())
 }
@@ -100,7 +218,7 @@ async fn round_robin_wraps_on_failure_without_skipping_a_turn() -> Result<()> {
     let failed = TcpListener::bind(LOCAL).await?;
     upstreams.push(config(format!("tcp://{}", failed.local_addr()?)));
     let failure = tokio::spawn(async move { drop(failed.accept().await.unwrap()) });
-    let server = Server::new(upstreams, LoadBalance::RoundRobin, 1000, 8)?;
+    let server = Server::new(upstreams, LoadBalance::RoundRobin, 1000, 8, 0)?;
     assert!(server.resolve(BytesMut::new(), true).await.is_none());
     for (i, count) in [1, 2, 1, 1, 2].into_iter().enumerate() {
         let answer = server.resolve(QUERY.into(), i % 2 == 0).await.unwrap();
@@ -196,7 +314,7 @@ async fn udp_truncation_retries_tcp_through_proxy() -> Result<()> {
     let (socks, count) = proxy().await?;
     let mut up = config(format!("udp://{address}"));
     up.socks5 = Some(socks);
-    let server = Server::new(vec![up], LoadBalance::default(), 2000, 8)?;
+    let server = Server::new(vec![up], LoadBalance::default(), 2000, 8, 0)?;
     tokio::spawn(async move {
         let mut buf = [0; 512];
         let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
@@ -218,7 +336,7 @@ async fn udp_truncation_retries_tcp_through_proxy() -> Result<()> {
 async fn invalid_udp_answers_and_tcp_pipeline() -> Result<()> {
     let udp = UdpSocket::bind(LOCAL).await?;
     let up = config(format!("udp://{}", udp.local_addr()?));
-    let server = Arc::new(Server::new(vec![up], LoadBalance::default(), 2000, 8)?);
+    let server = Arc::new(Server::new(vec![up], LoadBalance::default(), 2000, 8, 0)?);
     let listener = TcpListener::bind(LOCAL).await?;
     let mut stream = dns::framed(TcpStream::connect(listener.local_addr()?).await?);
     tokio::spawn(server.tcp(listener));
@@ -258,6 +376,7 @@ async fn udp_listener_and_tcp_pool() -> Result<()> {
         LoadBalance::default(),
         2000,
         4,
+        0,
     )?);
     let socket = UdpSocket::bind(LOCAL).await?;
     let client = UdpSocket::bind(LOCAL).await?;
@@ -292,7 +411,7 @@ async fn proxy_failure_never_dials_directly() -> Result<()> {
         username: None,
         password: None,
     });
-    let server = Server::new(vec![up], LoadBalance::default(), 40, 1)?;
+    let server = Server::new(vec![up], LoadBalance::default(), 40, 1, 0)?;
     let answer = server.resolve(QUERY.into(), true).await.unwrap();
     assert_eq!(Header::for_message_slice(&answer).rcode(), Rcode::SERVFAIL);
     assert!(dest.try_recv(&mut [0; 64]).is_err());

@@ -19,6 +19,7 @@ pub struct Query {
     pub data: Bytes,
     pub id: u16,
     pub udp_limit: usize,
+    pub cacheable: bool,
     question_end: usize,
 }
 
@@ -46,13 +47,25 @@ impl Query {
                 false,
             )));
         }
-        let udp_limit =
-            msg.opt()
-                .map_or(512, |opt| opt.udp_payload_size().clamp(512, 4096)) as usize;
+        let counts = msg.header_counts();
+        let opt = msg.opt();
+        let cacheable = !header.tc()
+            && !matches!(question.qtype(), Rtype::TKEY | Rtype::TSIG)
+            && counts.ancount() == 0
+            && counts.nscount() == 0
+            && match counts.arcount() {
+                0 => true,
+                1 => opt
+                    .as_ref()
+                    .is_some_and(|o| o.version() == 0 && o.opt().is_empty()),
+                _ => false,
+            };
+        let udp_limit = opt.map_or(512, |opt| opt.udp_payload_size().clamp(512, 4096)) as usize;
         Ok(Self {
             id: header.id(),
             question_end,
             udp_limit,
+            cacheable,
             data: data.freeze(),
         })
     }

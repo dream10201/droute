@@ -12,6 +12,8 @@ pub struct Config {
     pub load_balance: LoadBalance,
     pub timeout_ms: Option<u32>,
     pub max_inflight: Option<u16>,
+    #[serde(default)]
+    pub cache_max_mib: usize,
 }
 
 #[derive(Default, Deserialize)]

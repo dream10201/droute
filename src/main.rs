@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod dns;
 mod h3;
@@ -10,6 +11,7 @@ mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
+use cache::Cache;
 use config::{Config, Endpoint, LoadBalance, Protocol};
 use dns::Query;
 use domain::base::{Header, iana::Rcode};
@@ -17,10 +19,10 @@ use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use std::{
     env, fs,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
@@ -35,6 +37,7 @@ struct Server {
     load_balance: LoadBalance,
     cursor: AtomicUsize,
     timeout: Duration,
+    cache: Option<Mutex<Cache>>,
     queries: Arc<Semaphore>,
     clients: Arc<Semaphore>,
 }
@@ -45,10 +48,14 @@ impl Server {
         load_balance: LoadBalance,
         timeout_ms: u32,
         limit: u16,
+        cache_max_mib: usize,
     ) -> Result<Self> {
         let limit = usize::from(limit);
         ensure!(limit > 0 && timeout_ms > 0, "limits must be positive");
         ensure!(!upstreams.is_empty(), "upstream required");
+        let cache_bytes = cache_max_mib
+            .checked_mul(1024 * 1024)
+            .context("cache_max_mib too large")?;
         Ok(Self {
             upstreams: upstreams
                 .into_iter()
@@ -58,6 +65,7 @@ impl Server {
             load_balance,
             cursor: AtomicUsize::new(0),
             timeout: Duration::from_millis(timeout_ms.into()),
+            cache: (cache_bytes > 0).then(|| Mutex::new(Cache::new(cache_bytes))),
             queries: Arc::new(Semaphore::new(limit)),
             clients: Arc::new(Semaphore::new(limit)),
         })
@@ -79,18 +87,35 @@ impl Server {
             Ok(query) => query,
             Err(response) => return response,
         };
+        let answer = self.lookup(&mut request).await;
+        if udp && answer.len() > request.udp_limit {
+            return Some(request.reply(Header::for_message_slice(&answer).rcode(), true));
+        }
+        Some(answer)
+    }
+
+    async fn lookup(&self, request: &mut Query) -> Bytes {
+        let cache = self.cache.as_ref().filter(|_| request.cacheable);
+        if let Some(cache) = cache
+            && let Some(answer) = cache.lock().unwrap().get(request, Instant::now())
+        {
+            return answer;
+        }
         for index in self.upstream_order() {
             if let Some(answer) = self.upstreams[index]
-                .query(&mut request, self.timeout, index)
+                .query(request, self.timeout, index)
                 .await
             {
-                if udp && answer.len() > request.udp_limit {
-                    return Some(request.reply(Header::for_message_slice(&answer).rcode(), true));
+                if let Some(cache) = cache {
+                    cache
+                        .lock()
+                        .unwrap()
+                        .insert(request, &answer, Instant::now());
                 }
-                return Some(answer.freeze());
+                return answer.freeze();
             }
         }
-        Some(request.reply(Rcode::SERVFAIL, false))
+        request.reply(Rcode::SERVFAIL, false)
     }
 
     async fn udp(self: Arc<Self>, socket: UdpSocket) -> Result<()> {
@@ -189,6 +214,7 @@ async fn main() -> Result<()> {
         cfg.load_balance,
         cfg.timeout_ms.unwrap_or(3000),
         cfg.max_inflight.unwrap_or(512),
+        cfg.cache_max_mib,
     )?);
     let mut listeners = JoinSet::new();
     for url in cfg.listen {
